@@ -27,7 +27,7 @@ CIMA(
   jacobian_diagnostics = TRUE,
   singularity_method = NULL,
   tilting_diagnostics = FALSE,
-  gmm_method = c("one-step", "two-step"),
+  gmm_method = c("one-step", "reconstruction", "Hansen two-step"),
   method = c("common", "MVLP"),
   variance = TRUE,
   bootstrap_reps = 200L,
@@ -75,10 +75,11 @@ trials use A.6.3 reconstruction. Repeated horizons require joint Sigma.}
 \item{mu_se}{Optional trial-named vectors of covariate-summary SEs, excluding
 the intercept, in original tilting-basis order. NA uses working variances.}
 
-\item{W}{Optional positive-definite GMM weight in report-row order. Default
-diagonal entries are inverse n_s*seTE^2; if any SE is zero, the default is
-identity (decided within each trial for MVLP). MVLP uses only the
-trial-diagonal blocks of a supplied W.}
+\item{W}{Optional user-supplied positive-definite GMM weight in report-row
+order. With \code{gmm_method = "one-step"} (default) it is the final weight,
+i.e., the user-supplied weighting option; with \code{"reconstruction"} or
+\code{"Hansen two-step"} it only replaces the default weight of the first-stage
+pilot fit. MVLP uses only its trial-diagonal blocks.}
 
 \item{formula_control}{Optional working control regression formula or named
 list, used only for reconstructed variance (A.6.3). Default is the CATE
@@ -118,12 +119,21 @@ dimensionless penalties after scaling, only for singular systems.}
 \item{tilting_diagnostics}{Compute the A.4.1 sufficient-span diagnostic;
 FALSE by default. It cannot establish that A6 fails.}
 
-\item{gmm_method}{One-step (default) or two-step. Two-step uses the estimated
-full moment sampling covariance to construct its second-stage weight; with
-MVLP, each trial inverts its own moment covariance block. Redundant
+\item{gmm_method}{GMM weighting. \code{"one-step"} (default) uses the diagonal
+weight \verb{1/(n_s seTE^2)} from the reported marginal variances (identity if
+any SE is zero, decided within each trial for MVLP), or a user-supplied
+\code{W}. \code{"reconstruction"} refits with the inverse of every trial's full
+covariance of its reported effects: the effect block of the A.6.3
+reconstruction, or of a supplied \code{Sigma}. It is on the same \code{n_s} scale as
+the one-step weight, whose diagonal it shares, and is block diagonal by
+trial. \code{"Hansen two-step"} refits with the inverse of the estimated full
+moment sampling covariance, including the Q, effect and covariate-summary
+contributions; with MVLP, each trial inverts its own block. Both refits
+start from the one-step pilot and hold their weight fixed in the final
+variance, and both need the covariance even if variance=FALSE. Redundant
 covariance directions are removed; informative zero-variance directions
-require ridge or a one-step analysis. Covariance estimation is needed for
-two-step even if variance=FALSE.}
+require ridge or a one-step analysis. The value \code{"two-step"} of earlier
+versions is now \code{"Hansen two-step"}.}
 
 \item{method}{\code{"common"} (default): one CATE shared by all trials (A1-A6).
 \code{"MVLP"}: trial-specific CATEs, each identified from its own trial's
@@ -135,8 +145,8 @@ which is therefore computed even when variance=FALSE.}
 
 \item{variance}{Calculate variance (default TRUE). FALSE permits point-only
 one-step common-CATE fits when cross-time covariance or feasible working
-risk models are absent. Two-step and MVLP fits still compute the covariance
-for their weights but do not report it.}
+risk models are absent. Reconstruction, Hansen two-step and MVLP fits still
+compute the covariance for their weights but do not report it.}
 
 \item{bootstrap_reps}{Number of copula refit replicates, default 200.}
 
@@ -161,7 +171,10 @@ A CIMA object with CATE, ATE, joint target estimates, normalized
 reports, tilting fits, Jacobians, influence/variance components, diagnostics
 and copula metadata. \code{diagnostics$identification} gives the moment-Jacobian
 rank (one row per trial for MVLP) and \code{variance$working_control} the working
-control model used for each trial. For MVLP, \code{CATE$theta} stacks the
+control model used for each trial. \code{gmm$weighting} names the GMM weighting
+(one-step, user-supplied W, reconstruction or Hansen two-step); \code{gmm} also
+holds the pilot fit and the second-stage weight (\code{gmm$reconstruction} or
+\code{gmm$optimal}). For MVLP, \code{CATE$theta} stacks the
 trial-specific coefficients (named \code{trial:term}) and \code{\link[=coef]{coef()}} returns them
 as a term-by-trial matrix; \code{target$estimates} and \code{target$vcov} hold the
 pooled target effects; \code{target$trial_estimates} and \code{target$trial_vcov} the

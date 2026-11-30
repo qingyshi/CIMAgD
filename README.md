@@ -1,6 +1,8 @@
 # CIMAgD
 
-CIMAgD estimates an additive conditional average treatment effect (CATE) from aggregate randomized-trial reports, then averages it in a target population. Version 0.1.1 implements the paper’s method: normalized exponential tilting, linear-basis GMM, target subgroups and optional time models, identification/span diagnostics, and joint influence-function variance estimation. Two estimation methods are available: one CATE common to all trials (`method = "common"`, the default) or trial-specific CATEs whose transported effects are combined by minimum-variance linear pooling (`method = "MVLP"`).
+CIMAgD estimates an additive conditional average treatment effect (CATE) from aggregate randomized-trial reports, then averages it in a target population. Version 0.1.2 implements the paper’s method: normalized exponential tilting, linear-basis GMM, target subgroups and optional time models, identification/span diagnostics, and joint influence-function variance estimation. Two estimation methods are available: one CATE common to all trials (`method = "common"`, the default) or trial-specific CATEs whose transported effects are combined by minimum-variance linear pooling (`method = "MVLP"`).
+
+For more than two treatments, the sister package [CINMA](https://github.com/qingyshi/CINMA) (causally interpretable network meta-analysis) extends CIMAgD to treatment networks; see [Network extension: CINMA](#network-extension-cinma).
 
 ## Quick example
 
@@ -68,7 +70,13 @@ vcov(pooled, type = "trial")       # joint covariance of the trial-specific effe
 
 The trial-specific transported effects share the target sample (and the Q sample when it differs), so they are correlated. Their joint covariance V follows A.7, including these shared-sample terms, and the pooled effect uses `w = V^{-1} 1 / (1' V^{-1} 1)`, with variance `1 / (1' V^{-1} 1)`. Every target estimand, i.e., the overall effect and each target subgroup at each horizon, is pooled with its own weights, and the joint covariance of the pooled estimates is returned. Weights can be negative when trial-specific effects are strongly correlated. Pooled subgroup effects additionally require the subgroup version of A1p. A singular V stops the fit unless a singularity method is chosen, in which case Moore-Penrose weights are used and Wald inference is withheld. Since the weights require V, MVLP computes the covariance even with `variance = FALSE` but then does not report it. In the HF example, the HFrEF and HFpEF trials enroll different LVEF ranges, so A2p is doubtful; the example only illustrates the interface.
 
-For MVLP, `coef()` returns a term-by-trial matrix, `predict()` returns one CATE column per trial, `fit$CATE$theta` and `vcov(fit)` use stacked `trial:term` coefficients, and `fit$ATE$by_trial` lists the trial-specific overall effects. A supplied `W` contributes only its trial-diagonal blocks, and two-step GMM inverts each trial's own moment covariance block.
+For MVLP, `coef()` returns a term-by-trial matrix, `predict()` returns one CATE column per trial, `fit$CATE$theta` and `vcov(fit)` use stacked `trial:term` coefficients, and `fit$ATE$by_trial` lists the trial-specific overall effects. A supplied `W` contributes only its trial-diagonal blocks, the Hansen two-step inverts each trial's own moment covariance block, and the reconstruction weight is block diagonal by trial for both methods.
+
+## Network extension: CINMA
+
+[CINMA](https://github.com/qingyshi/CINMA) is the sister package for causally interpretable network meta-analysis. It extends CIMAgD from one treatment comparison to a network of two-arm trials comparing several treatments. CINMA models one node function per treatment, whose differences are coherent CATEs for every comparison, and estimates all comparisons in a target population, overall and in target subgroups. It accepts individual participant data, aggregate reports in the CIMAgD format (`data_agd` with `mu`, and `Q` or `summaryX`), or both. Its aggregate-data estimator carries over CIMAgD's exponential tilting, one-step GMM and A.6.3 covariance reconstruction.
+
+The two packages name their GMM procedures explicitly. In CINMA, "two-step GMM" is the estimator for mixed individual and aggregate data. In CIMAgD, `"Hansen two-step"` refits with the inverse estimated moment covariance.
 
 ## Aggregate reports
 
@@ -135,11 +143,22 @@ Integration uses common Gaussian draws across bootstrap refits, with `bootstrap_
 
 ## GMM estimation
 
-`gmm_method="one-step"` is the default. Its default weight is diagonal inverse `n_s*seTE^2`, or identity if any contrast SE is zero (decided separately for each trial with MVLP); a supplied positive-definite `W` overrides this initial weight.
+Four GMM weightings are available. `fit$gmm$weighting` records the one used, and `print(fit)` reports it.
 
-`gmm_method="two-step"` first fits the model, estimates the full moment sampling covariance, and uses its inverse as the second-stage weight. This covariance includes both the combined Q contribution and joint trial effect/summary contributions. Purely redundant covariance directions are removed by a range inverse. Informative zero-variance directions require one-step estimation or explicit `singularity_method="ridge"`. Inspect `fit$gmm` for the pilot estimate, covariance source, rank and inversion method. Covariance reconstruction is required for two-step weighting even with `variance=FALSE`.
+| Weighting | How to request it | Weight |
+|---|---|---|
+| One-step (default) | `gmm_method = "one-step"` | Diagonal `1/(n_s*seTE^2)` from the reported marginal variances; identity if any contrast SE is zero (decided within each trial with MVLP). |
+| User-supplied | `W = ...` with `gmm_method = "one-step"` | The supplied positive-definite `W`, still a one-step fit. |
+| Reconstruction | `gmm_method = "reconstruction"` | Inverse of each trial's full covariance of its reported effects, block diagonal by trial. |
+| Hansen two-step | `gmm_method = "Hansen two-step"` | Inverse of the estimated full moment sampling covariance. |
 
-With copula bootstrap, refitted copulas estimate the pilot Q moment covariance. The resulting second-stage weight is held fixed across bootstrap coefficient fits, which is first-order equivalent under valid population GMM moments and avoids a nested bootstrap. The final analytic covariance is recomputed at the second-stage coefficients before its Q component is replaced by bootstrap covariance.
+`gmm_method = "reconstruction"` first fits the one-step pilot, then reconstructs each trial's joint covariance as in A.6.3 (or takes it from a supplied `Sigma`) and refits with the inverse of its effect block. This covariance is on the same `n_s` scale as the one-step weight, i.e., trial size times the sampling covariance, and its diagonal equals the one-step variances `n_s*seTE^2`. The reconstruction weight therefore keeps the one-step weight's scaling and adds the within-trial correlations between overlapping overall and subgroup reports. It contains no Q or covariate-summary uncertainty.
+
+`gmm_method = "Hansen two-step"` is Hansen's two-step GMM, called `"two-step"` before version 0.1.2. It also starts from the one-step pilot, estimates the full moment sampling covariance, and refits with its inverse. This covariance includes the combined Q contribution and the joint trial effect/summary contributions; with MVLP, each trial inverts its own block.
+
+Both second-stage weightings use a supplied `W` only as the pilot weight, hold their weight fixed in the final variance, and compute the covariance even with `variance=FALSE`. Purely redundant covariance directions are removed by a range inverse. Informative zero-variance directions, such as zero reported SEs, require one-step estimation or explicit `singularity_method="ridge"`. `fit$gmm` holds the pilot estimate and weight, and `fit$gmm$reconstruction` or `fit$gmm$optimal` the second-stage weight with its covariance, rank, inversion method and condition numbers. An overall report together with exhaustive subgroup partitions makes the reports nearly linearly dependent, so inverse-covariance weights can be unstable; check these condition numbers. In the HF example they are about 1e3, and the one-step weight remains the default.
+
+With copula bootstrap and the Hansen two-step, refitted copulas estimate the pilot Q moment covariance. Either second-stage weight is held fixed across bootstrap coefficient fits, which is first-order equivalent under valid population GMM moments and avoids a nested bootstrap. The final analytic covariance is recomputed at the second-stage coefficients before its Q component is replaced by bootstrap covariance.
 
 ## Variance and diagnostics
 
@@ -173,11 +192,11 @@ Repeated horizons within the same trial require a complete joint `Sigma` includi
 
 Canonical arguments now use `data_agd`, `formula_cate` and `formula_tilting`; the original camel-case aliases remain accepted. TE/SE-only input is insufficient for the requested variance reconstruction: add arm reports. The old effect-only `V` argument is replaced by joint `Sigma`; use `W` for a custom GMM weight. The old exported implementation helpers (`gmmFun`, `tiltingModel`, `vcovFun`) have been replaced by the documented diagnostics, preparation function, and standard `coef`, `vcov`, `predict` methods.
 
-RDS copies are in `data/` for development and installed under `system.file("extdata", ..., package="CIMAgD")`. Standard `data(dataHF)` and `data(sumstatsPULSE)` also work. Examples and tests depend only on these packaged data; no external raw file or data-creation script is needed.
+The datasets are stored as `.rda` files in `data/` and load with `data(dataHF)` and `data(sumstatsPULSE)`. Identical `.rds` copies are in `inst/extdata` and are installed under `system.file("extdata", ..., package="CIMAgD")`. Examples and tests depend only on these packaged data; no external raw file or data-creation script is needed.
 
 ```r
 devtools::test()
 # Or build the source package and run R CMD check --no-manual.
 ```
 
-The [version history](inst/doc/version.md) records implemented changes; the [validation report](inst/doc/validation.md) records the checks against the current version. The package implements the main estimator and Appendices A.1, A.3, A.4.1, A.6.1, A.6.3 and A.7 of the paper. Indirect treatment comparisons (Section 2.4), relative effects (A.2), the misspecification-robust variance (A.6.2) and the conditional arm-mean estimator (A.8) are not implemented; A.8-type working control means are used only for covariance reconstruction.
+The [news file](NEWS.md) records the changes of every version; the [validation report](inst/doc/validation.md) records the checks against the current version. The package implements the main estimator and Appendices A.1, A.3, A.4.1, A.6.1, A.6.3 and A.7 of the paper. Indirect treatment comparisons (Section 2.4), relative effects (A.2), the misspecification-robust variance (A.6.2) and the conditional arm-mean estimator (A.8) are not implemented; A.8-type working control means are used only for covariance reconstruction.

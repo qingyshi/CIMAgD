@@ -85,10 +85,10 @@ test_that("identification is checked trial by trial", {
   expect_true(all(is.finite(regularized$target$sensitivity_vcov)))
 })
 
-test_that("two-step MVLP inverts each trial's own moment covariance block", {
+test_that("Hansen two-step MVLP inverts each trial's own moment covariance block", {
   a <- two_trials()
   pilot <- do.call(CIMA, c(a, list(method = "MVLP")))
-  fit <- do.call(CIMA, c(a, list(method = "MVLP", gmm_method = "two-step")))
+  fit <- do.call(CIMA, c(a, list(method = "MVLP", gmm_method = "Hansen two-step")))
   C <- pilot$variance$moment_covariance
   for (r in list(1:5, 6:10)) {
     expect_equal(unname(fit$moments$W[r, r] %*% C[r, r]), diag(5), tolerance = 1e-6)

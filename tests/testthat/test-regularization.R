@@ -11,7 +11,7 @@ test_that("diagnostic switches and conditional solver defaults are independent",
   expect_equal(vcov(quiet), vcov(f), tolerance = 1e-12)
   span <- fit_small(jacobian_diagnostics = FALSE, tilting_diagnostics = TRUE)
   expect_true(span$diagnostics$sufficiency$s1[[1]]$sufficient)
-  expect_output(print(quiet), "GMM: one-step")
+  expect_output(print(quiet), "GMM weighting: one-step")
   a <- small_example(); a$formula_cate <- ~ x + z + I(2*x)
   expect_error(do.call(CIMA, c(a, list(jacobian_diagnostics=FALSE, singularity_method="none"))),
     "singular", class="cima_singularity")

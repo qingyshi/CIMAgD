@@ -34,10 +34,11 @@
 #'   trials use A.6.3 reconstruction. Repeated horizons require joint Sigma.
 #' @param mu_se Optional trial-named vectors of covariate-summary SEs, excluding
 #'   the intercept, in original tilting-basis order. NA uses working variances.
-#' @param W Optional positive-definite GMM weight in report-row order. Default
-#'   diagonal entries are inverse n_s*seTE^2; if any SE is zero, the default is
-#'   identity (decided within each trial for MVLP). MVLP uses only the
-#'   trial-diagonal blocks of a supplied W.
+#' @param W Optional user-supplied positive-definite GMM weight in report-row
+#'   order. With `gmm_method = "one-step"` (default) it is the final weight,
+#'   i.e., the user-supplied weighting option; with `"reconstruction"` or
+#'   `"Hansen two-step"` it only replaces the default weight of the first-stage
+#'   pilot fit. MVLP uses only its trial-diagonal blocks.
 #' @param formula_control Optional working control regression formula or named
 #'   list, used only for reconstructed variance (A.6.3). Default is the CATE
 #'   basis. Each trial first fits its own working control mean. A trial whose
@@ -67,12 +68,21 @@
 #'   dimensionless penalties after scaling, only for singular systems.
 #' @param tilting_diagnostics Compute the A.4.1 sufficient-span diagnostic;
 #'   FALSE by default. It cannot establish that A6 fails.
-#' @param gmm_method One-step (default) or two-step. Two-step uses the estimated
-#'   full moment sampling covariance to construct its second-stage weight; with
-#'   MVLP, each trial inverts its own moment covariance block. Redundant
+#' @param gmm_method GMM weighting. `"one-step"` (default) uses the diagonal
+#'   weight `1/(n_s seTE^2)` from the reported marginal variances (identity if
+#'   any SE is zero, decided within each trial for MVLP), or a user-supplied
+#'   `W`. `"reconstruction"` refits with the inverse of every trial's full
+#'   covariance of its reported effects: the effect block of the A.6.3
+#'   reconstruction, or of a supplied `Sigma`. It is on the same `n_s` scale as
+#'   the one-step weight, whose diagonal it shares, and is block diagonal by
+#'   trial. `"Hansen two-step"` refits with the inverse of the estimated full
+#'   moment sampling covariance, including the Q, effect and covariate-summary
+#'   contributions; with MVLP, each trial inverts its own block. Both refits
+#'   start from the one-step pilot and hold their weight fixed in the final
+#'   variance, and both need the covariance even if variance=FALSE. Redundant
 #'   covariance directions are removed; informative zero-variance directions
-#'   require ridge or a one-step analysis. Covariance estimation is needed for
-#'   two-step even if variance=FALSE.
+#'   require ridge or a one-step analysis. The value `"two-step"` of earlier
+#'   versions is now `"Hansen two-step"`.
 #' @param method `"common"` (default): one CATE shared by all trials (A1-A6).
 #'   `"MVLP"`: trial-specific CATEs, each identified from its own trial's
 #'   reports, transported to the target and combined by minimum-variance linear
@@ -82,8 +92,8 @@
 #'   which is therefore computed even when variance=FALSE.
 #' @param variance Calculate variance (default TRUE). FALSE permits point-only
 #'   one-step common-CATE fits when cross-time covariance or feasible working
-#'   risk models are absent. Two-step and MVLP fits still compute the covariance
-#'   for their weights but do not report it.
+#'   risk models are absent. Reconstruction, Hansen two-step and MVLP fits still
+#'   compute the covariance for their weights but do not report it.
 #' @param bootstrap_reps Number of copula refit replicates, default 200.
 #' @param bootstrap_mc_size Numerical integration size for bootstrap, default
 #'   max(10000, 2*summaryX$n). Common Gaussian draws are reused for integration
@@ -100,7 +110,10 @@
 #'   reports, tilting fits, Jacobians, influence/variance components, diagnostics
 #'   and copula metadata. `diagnostics$identification` gives the moment-Jacobian
 #'   rank (one row per trial for MVLP) and `variance$working_control` the working
-#'   control model used for each trial. For MVLP, `CATE$theta` stacks the
+#'   control model used for each trial. `gmm$weighting` names the GMM weighting
+#'   (one-step, user-supplied W, reconstruction or Hansen two-step); `gmm` also
+#'   holds the pilot fit and the second-stage weight (`gmm$reconstruction` or
+#'   `gmm$optimal`). For MVLP, `CATE$theta` stacks the
 #'   trial-specific coefficients (named `trial:term`) and [coef()] returns them
 #'   as a term-by-trial matrix; `target$estimates` and `target$vcov` hold the
 #'   pooled target effects; `target$trial_estimates` and `target$trial_vcov` the
@@ -147,7 +160,8 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
                  match_subgroup_proportions = FALSE, time_indexed = FALSE,
                  target_times = NULL, target_subgroups = list(), q_target_shared = NULL,
                  jacobian_diagnostics = TRUE, singularity_method = NULL,
-                 tilting_diagnostics = FALSE, gmm_method = c("one-step", "two-step"),
+                 tilting_diagnostics = FALSE,
+                 gmm_method = c("one-step", "reconstruction", "Hansen two-step"),
                  method = c("common", "MVLP"),
                  variance = TRUE, bootstrap_reps = 200L, bootstrap_mc_size = NULL,
                  seed = NULL, control = list(), dataAgD = NULL,
@@ -178,6 +192,9 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
   singularity_method <- match.arg(singularity_method, c("none", "minimum-norm", "ridge"))
   ctl$singularity_method <- singularity_method
   ctl$jacobian_diagnostics <- jacobian_diagnostics
+  if (identical(gmm_method, "two-step"))
+    stop("gmm_method='two-step' is now 'Hansen two-step' (inverse estimated moment covariance); ",
+         "'reconstruction' inverts the reconstructed covariance of the reported effects.", call. = FALSE)
   gmm_method <- match.arg(gmm_method)
   method <- match.arg(method)
   trial_specific <- method == "MVLP"
@@ -223,15 +240,23 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
       match_subgroup_proportions, time_indexed, times, W, ctl, diagnostics = tilting_diagnostics,
       method = method)
     fit <- core$fit; context <- core$context
-    two_step <- gmm_method == "two-step"
+    # Reconstruction and Hansen two-step weights refit from the one-step pilot.
+    second_stage <- gmm_method != "one-step"
     # MVLP needs the covariance of the trial-specific estimates for its weights.
     keep_covariance <- variance || trial_specific
-    vc_pilot <- if (keep_covariance || two_step) variance_components(context, fit, Sigma, mu_se, formula_control, ctl) else NULL
-    gmm <- list(method = gmm_method, steps = if (two_step) 2L else 1L,
-                initial_theta = fit$theta, initial_W = fit$W, optimal = NULL)
+    vc_pilot <- if (keep_covariance || second_stage) variance_components(context, fit, Sigma, mu_se, formula_control, ctl) else NULL
+    gmm <- list(method = gmm_method,
+                weighting = if (second_stage) gmm_method else if (is.null(W)) "one-step" else "user-supplied W (one-step)",
+                steps = if (second_stage) 2L else 1L,
+                initial_theta = fit$theta, initial_W = fit$W, reconstruction = NULL, optimal = NULL)
     bootstrap_q <- !is.null(spec_q) && q_method == "bootstrap"
-    prepared_bootstrap <- NULL
-    if (two_step) {
+    prepared_bootstrap <- weight <- NULL
+    if (gmm_method == "reconstruction") {
+      weight <- reconstruction_weight(vc_pilot, d, context$moments$J_m_theta, ctl)
+      gmm$reconstruction <- weight
+      weight_note <- paste("Reconstruction weighting:", weight$method)
+    }
+    if (gmm_method == "Hansen two-step") {
       covariance <- vc_pilot$moment_covariance
       if (bootstrap_q) {
         prepared_bootstrap <- prepare_copula_bootstrap(spec_q, integration_noise, bootstrap_reps,
@@ -239,20 +264,23 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
           time_indexed, times, W, ctl, fit$theta, method)
         covariance <- prepared_bootstrap$moment_covariance + vc_pilot$trial_moment_covariance
       }
-      optimal <- optimal_weight_blocks(covariance, context$moments$J_m_theta, fit$blocks, ctl)
-      optimal$source <- if (is.null(prepared_bootstrap)) "analytic Q and trial covariance" else "refitted copula bootstrap and trial covariance"
-      fit <- fit_gmm(d, context$moments, context$trial_info, optimal$W, ctl, weight_psd = TRUE, blocks = fit$blocks)
-      fit$weight_note <- paste("Two-step GMM:", optimal$method)
-      gmm$optimal <- optimal
+      weight <- optimal_weight_blocks(covariance, context$moments$J_m_theta, fit$blocks, ctl)
+      weight$source <- if (is.null(prepared_bootstrap)) "analytic Q and trial covariance" else "refitted copula bootstrap and trial covariance"
+      gmm$optimal <- weight
+      weight_note <- paste("Hansen two-step GMM:", weight$method)
     }
-    vc <- if (two_step && keep_covariance) variance_components(context, fit, Sigma, mu_se, formula_control, ctl) else if (keep_covariance) vc_pilot else NULL
+    if (second_stage) {
+      fit <- fit_gmm(d, context$moments, context$trial_info, weight$W, ctl, weight_psd = TRUE, blocks = fit$blocks)
+      fit$weight_note <- weight_note
+    }
+    vc <- if (second_stage && keep_covariance) variance_components(context, fit, Sigma, mu_se, formula_control, ctl) else if (keep_covariance) vc_pilot else NULL
     target_fit <- fit_target(target, context$basis, fit, target_times, target_subgroups, vc, shared)
     bootstrap <- NULL
     if (bootstrap_q && keep_covariance) {
       bootstrap <- bootstrap_copula(spec_q, integration_noise, bootstrap_reps,
         d, mu, formula_cate, formula_tilting, trial_info, match_subgroup_proportions,
-        time_indexed, times, if (two_step) fit$W else W, ctl, target, shared, target_times, target_subgroups,
-        prepared = prepared_bootstrap, weight_psd = two_step, theta_reference = fit$theta, method = method)
+        time_indexed, times, if (second_stage) fit$W else W, ctl, target, shared, target_times, target_subgroups,
+        prepared = prepared_bootstrap, weight_psd = second_stage, theta_reference = fit$theta, method = method)
       vc$q_covariance_plugin <- vc$q_covariance
       vc$q_covariance <- bootstrap$theta_covariance
       vc$vcov_theta <- symmetrize(vc$trial_covariance + vc$q_covariance)
@@ -269,7 +297,7 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
       vc$moment_covariance <- bootstrap$moment_covariance + vc$trial_moment_covariance
     }
     regularized <- fit$regularization$used || any(vapply(context$tilting,
-      function(x) x$regularization$used, logical(1))) || (two_step && gmm$optimal$ridge > 0)
+      function(x) x$regularization$used, logical(1))) || (second_stage && weight$ridge > 0)
     pooling <- NULL
     if (trial_specific) {
       # Weights use the full trial-specific covariance, before any inference is withheld.
@@ -427,7 +455,7 @@ print.CIMA <- function(x, digits = 4, ...) {
   wc <- x$variance$working_control
   if (!is.null(wc) && any(wc$model == "common"))
     cat("Common working control mean (A.6.3) used for:", paste(wc$trial[wc$model == "common"], collapse = ", "), "\n")
-  cat("GMM:", x$gmm$method, "\n")
+  cat("GMM weighting:", x$gmm$weighting %||% x$gmm$method, "\n")
   if (x$regularization$used) cat(x$inference_status, "\n")
   invisible(x)
 }

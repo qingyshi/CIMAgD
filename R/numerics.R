@@ -72,13 +72,17 @@ symmetric_inverse <- function(a, label, control, report = TRUE) {
        method = method, used = rank < ncol(a), ridge = lambda, scales = scale)
 }
 
-optimal_weight <- function(covariance, jacobian, control, label = "Moment sampling covariance") {
+# Inverse-covariance GMM weight on the covariance range, used by the Hansen
+# two-step and reconstruction weightings. The condition number of the scaled
+# covariance flags nearly dependent reports, whose inverse weights can be unstable.
+optimal_weight <- function(covariance, jacobian, control, label = "Moment sampling covariance",
+                           purpose = "Hansen two-step GMM") {
   covariance <- validate_covariance(covariance, nrow(jacobian), label)
   sd <- sqrt(pmax(diag(covariance), 0)); sd[sd == 0] <- 1
   correlation <- symmetrize(covariance / outer(sd, sd))
   e <- eigen(correlation, symmetric = TRUE)
   keep <- e$values > max(e$values, 0) * control$rank_tol
-  if (!any(keep)) stop("Two-step GMM needs a nonzero moment covariance (", label,
+  if (!any(keep)) stop(purpose, " needs a nonzero covariance (", label,
     "); use one-step GMM for deterministic moments.", call. = FALSE)
   lambda <- 0
   if (!all(keep)) {
@@ -94,12 +98,38 @@ optimal_weight <- function(covariance, jacobian, control, label = "Moment sampli
     tcrossprod(sweep(e$vectors[, keep, drop = FALSE], 2, sqrt(e$values[keep]), "/"))
   W <- symmetrize(inverse / outer(sd, sd))
   list(W = W, covariance = covariance, rank = sum(keep), ridge = lambda,
+       condition = if (min(e$values) > 0) max(e$values) / min(e$values) else Inf,
        method = if (lambda > 0) "scaled ridge" else if (all(keep)) "inverse" else "inverse on covariance range")
 }
 
-# Two-step weights per CATE block. For MVLP each trial's second-stage weight is
-# the inverse of that trial's own moment covariance block, so every trial-specific
-# CATE remains a separate GMM fit as in A.7.
+# Reconstruction weighting: invert every trial's full influence covariance of its
+# reported effects, i.e., the effect block of its A.6.3 reconstruction (or of a
+# supplied Sigma). It keeps the n_s scale and the diagonal n_s * seTE^2 of the
+# one-step weight and adds the correlations between a trial's overlapping
+# reports. Trials are independent, so the weight is block diagonal by trial.
+reconstruction_weight <- function(variance, d, B, control) {
+  J <- nrow(d)
+  W <- covariance <- matrix(0, J, J, dimnames = list(d$row_id, d$row_id))
+  parts <- list()
+  for (s in unique(d$trial)) {
+    r <- which(d$trial == s)
+    sigma <- variance$trials[[s]]$Sigma[seq_along(r), seq_along(r), drop = FALSE]
+    parts[[s]] <- optimal_weight(sigma, B[r, , drop = FALSE], control,
+      paste0("Reconstructed effect covariance for trial ", s), "Reconstruction weighting")
+    W[r, r] <- parts[[s]]$W; covariance[r, r] <- sigma
+  }
+  methods <- unique(vapply(parts, `[[`, character(1), "method"))
+  list(W = W, covariance = covariance, rank = sum(vapply(parts, `[[`, numeric(1), "rank")),
+       ridge = max(vapply(parts, `[[`, numeric(1), "ridge")),
+       condition = vapply(parts, `[[`, numeric(1), "condition"),
+       method = paste("trial-specific", paste(methods, collapse = "/"), "of the reconstructed effect covariance"),
+       source = "effect block of each trial's reconstructed or supplied joint influence covariance",
+       by_trial = parts)
+}
+
+# Hansen two-step weights per CATE block. For MVLP each trial's second-stage
+# weight is the inverse of that trial's own moment covariance block, so every
+# trial-specific CATE remains a separate GMM fit as in A.7.
 optimal_weight_blocks <- function(covariance, B, blocks, control) {
   if (!is_trial_blocks(blocks)) return(optimal_weight(covariance, B, control))
   covariance <- validate_covariance(covariance, nrow(B), "Moment sampling covariance")
@@ -113,6 +143,7 @@ optimal_weight_blocks <- function(covariance, B, blocks, control) {
   methods <- unique(vapply(parts, `[[`, character(1), "method"))
   list(W = W, covariance = covariance, rank = sum(vapply(parts, `[[`, numeric(1), "rank")),
        ridge = max(vapply(parts, `[[`, numeric(1), "ridge")),
+       condition = vapply(parts, `[[`, numeric(1), "condition"),
        method = paste("trial-specific", paste(methods, collapse = "/")), by_trial = parts)
 }
 
