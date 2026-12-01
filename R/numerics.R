@@ -75,6 +75,8 @@ symmetric_inverse <- function(a, label, control, report = TRUE) {
 # Inverse-covariance GMM weight on the covariance range, used by the Hansen
 # two-step and reconstruction weightings. The condition number of the scaled
 # covariance flags nearly dependent reports, whose inverse weights can be unstable.
+# weight_condition is the condition number of the part actually inverted: exactly
+# redundant directions get zero weight and do not count, nearly redundant ones do.
 optimal_weight <- function(covariance, jacobian, control, label = "Moment sampling covariance",
                            purpose = "Hansen two-step GMM") {
   covariance <- validate_covariance(covariance, nrow(jacobian), label)
@@ -99,6 +101,8 @@ optimal_weight <- function(covariance, jacobian, control, label = "Moment sampli
   W <- symmetrize(inverse / outer(sd, sd))
   list(W = W, covariance = covariance, rank = sum(keep), ridge = lambda,
        condition = if (min(e$values) > 0) max(e$values) / min(e$values) else Inf,
+       weight_condition = if (lambda > 0) (max(e$values) + lambda) / (max(min(e$values), 0) + lambda) else
+         max(e$values[keep]) / min(e$values[keep]),
        method = if (lambda > 0) "scaled ridge" else if (all(keep)) "inverse" else "inverse on covariance range")
 }
 
@@ -122,6 +126,7 @@ reconstruction_weight <- function(variance, d, B, control) {
   list(W = W, covariance = covariance, rank = sum(vapply(parts, `[[`, numeric(1), "rank")),
        ridge = max(vapply(parts, `[[`, numeric(1), "ridge")),
        condition = vapply(parts, `[[`, numeric(1), "condition"),
+       weight_condition = vapply(parts, `[[`, numeric(1), "weight_condition"),
        method = paste("trial-specific", paste(methods, collapse = "/"), "of the reconstructed effect covariance"),
        source = "effect block of each trial's reconstructed or supplied joint influence covariance",
        by_trial = parts)
@@ -144,7 +149,32 @@ optimal_weight_blocks <- function(covariance, B, blocks, control) {
   list(W = W, covariance = covariance, rank = sum(vapply(parts, `[[`, numeric(1), "rank")),
        ridge = max(vapply(parts, `[[`, numeric(1), "ridge")),
        condition = vapply(parts, `[[`, numeric(1), "condition"),
+       weight_condition = vapply(parts, `[[`, numeric(1), "weight_condition"),
        method = paste("trial-specific", paste(methods, collapse = "/")), by_trial = parts)
+}
+
+# Inverse-covariance weights amplify the least variable directions of the
+# inverted covariance. Nearly redundant reports, such as an overall effect with
+# exhaustive subgroup partitions, make these directions nearly singular; when
+# the linear CATE does not fit all reports, the second-stage estimate can then
+# move far from the one-step fit. Ridge-regularized blocks are already reported
+# as regularized and are not repeated here.
+weight_caution <- function(weight, method, limit) {
+  parts <- weight$by_trial %||% list(weight)
+  k <- vapply(parts, `[[`, numeric(1), "weight_condition")
+  bad <- k > limit & vapply(parts, `[[`, numeric(1), "ridge") == 0
+  if (!any(bad)) return(character())
+  reconstruction <- method == "reconstruction"
+  fmt <- function(x) formatC(x, digits = 2, format = "g")
+  values <- if (is.null(weight$by_trial)) paste0("scaled condition number ", fmt(k), ", above ", fmt(limit)) else
+    paste0("scaled condition number above ", fmt(limit), ": ", paste0("trial ", names(k)[bad], " ", fmt(k[bad]), collapse = ", "))
+  paste0("The ", if (reconstruction) "reconstruction" else "Hansen two-step", " weight inverts ",
+    if (sum(bad) > 1) "nearly singular " else "a nearly singular ",
+    if (reconstruction) "effect covariance" else "moment covariance", if (sum(bad) > 1) "s" else "",
+    " (", values, "). ",
+    "Nearly redundant reports, such as an overall effect with exhaustive subgroup partitions, then get extreme weights, ",
+    "so the estimate can move far from the one-step fit when the linear CATE does not fit all reports. ",
+    "Compare it with the default one-step fit, or remove redundant reports.")
 }
 
 # A.7 minimum-variance linear pooling weights w = V^{-1}1 / (1'V^{-1}1).

@@ -42,6 +42,10 @@ test_that("packaged HF/PULSE data drive the actual example without fallback", {
   wc <- fit$variance$working_control
   expect_equal(wc$model, c("trial-specific", "trial-specific", "common", "common"))
   expect_true(all(grepl("unidentified", wc$trial_specific_issues[3:4])))
+  # The HF CATE stays well inside [-1, 1]: no truncation and no caution.
+  expect_equal(wc$cate_truncated, rep(0, 4))
+  expect_length(fit$cautions, 0)
+  expect_lt(max(abs(unlist(fit$diagnostics$cate_range[c("min", "max")]))), .2)
   # MVLP needs every trial to identify its own CATE.
   err <- tryCatch(CIMA(reports, hf_mu, Q, target = Q, method = "MVLP",
     formula_cate = ~ LVEF + preHHF + diabetes,

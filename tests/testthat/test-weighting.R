@@ -28,7 +28,8 @@ test_that("Hansen two-step handles redundant moments without arbitrary covarianc
   expect_equal(fit$gmm$optimal$ridge,0)
   expect_false(fit$regularization$used)
   expect_true(all(is.finite(vcov(fit))))
-  point <- fit_small(gmm_method="Hansen two-step",variance=FALSE)
+  # The reconstructed (not supplied) covariance is nearly singular, which is cautioned.
+  expect_warning(point <- fit_small(gmm_method="Hansen two-step",variance=FALSE),"nearly singular moment covariance")
   expect_equal(coef(point),coef(fit),tolerance=1e-10)
   expect_true(all(is.na(vcov(point))))
 })
@@ -44,8 +45,8 @@ test_that("informative noiseless moments are not silently discarded", {
 
 test_that("Hansen two-step copula bootstrap uses refit moments rather than integration noise", {
   a<-small_example(saturated=FALSE);a$Q<-a$target<-NULL;a$summaryX<-small_copula(700)
-  fit<-do.call(CIMA,c(a,list(q_method="bootstrap",gmm_method="Hansen two-step",
-    bootstrap_reps=12,bootstrap_mc_size=1800,seed=621)))
+  expect_warning(fit<-do.call(CIMA,c(a,list(q_method="bootstrap",gmm_method="Hansen two-step",
+    bootstrap_reps=12,bootstrap_mc_size=1800,seed=621))),"nearly singular moment covariance")
   expect_equal(fit$gmm$steps,2L)
   expect_match(fit$gmm$optimal$source,"refitted copula")
   expect_equal(fit$copula$bootstrap$successful,12L)
@@ -114,7 +115,8 @@ test_that("the four weighting options are labelled and a supplied W stays one-st
   expect_equal(piloted$gmm$initial_W, W, ignore_attr = TRUE)
   expect_equal(piloted$gmm$initial_theta, coef(user))
   expect_equal(unname(piloted$moments$W), unname(piloted$gmm$reconstruction$W))
-  expect_equal(do.call(CIMA, c(a, list(gmm_method = "Hansen two-step")))$gmm$weighting, "Hansen two-step")
+  expect_warning(hansen <- do.call(CIMA, c(a, list(gmm_method = "Hansen two-step"))), "nearly singular moment covariance")
+  expect_equal(hansen$gmm$weighting, "Hansen two-step")
   expect_error(do.call(CIMA, c(a, list(gmm_method = "two-step"))), "now 'Hansen two-step'")
   expect_error(do.call(CIMA, c(a, list(gmm_method = "optimal"))), "should be one of")
 })
@@ -144,4 +146,55 @@ test_that("MVLP and copula bootstrap keep the reconstruction weight fixed", {
   expect_equal(boot$copula$bootstrap$successful, 8L)
   expect_match(boot$copula$bootstrap$note, "second-stage weight is held fixed")
   expect_equal(vcov(boot), boot$variance$trial_covariance + boot$copula$bootstrap$theta_covariance, ignore_attr = TRUE)
+})
+
+test_that("badly conditioned second-stage weights are cautioned", {
+  a <- two_trials()
+  # The binary fixture's reconstruction weights have scaled condition numbers near 4e4.
+  rec <- expect_silent(do.call(CIMA, c(a, list(gmm_method = "reconstruction"))))
+  k <- rec$gmm$reconstruction$weight_condition
+  expect_equal(names(k), c("s1", "s2"))
+  expect_true(all(k > 1e4 & k < 1e5))
+  expect_length(rec$cautions, 0)
+  expect_equal(rec$gmm$weight_condition_limit, 1e5)
+  # weight_condition is the condition number of the scaled covariance that is inverted.
+  for (s in names(k)) {
+    e <- eigen(cov2cor(rec$gmm$reconstruction$by_trial[[s]]$covariance), symmetric = TRUE, only.values = TRUE)$values
+    expect_equal(unname(k[s]), max(e) / min(e), tolerance = 1e-8)
+  }
+  # A lower limit cautions both trials by name and still returns the same fit.
+  expect_warning(low <- do.call(CIMA, c(a, list(gmm_method = "reconstruction",
+    control = list(weight_condition_limit = 1e4)))),
+    "reconstruction weight inverts nearly singular effect covariances \\(scaled condition number above 1e\\+04: trial s1 .+, trial s2 ")
+  expect_equal(coef(low), coef(rec))
+  expect_length(low$cautions, 1)
+  expect_output(print(low), "Caution:")
+  # The Hansen weight for the same reports is worse conditioned; Inf disables the caution.
+  expect_warning(hansen <- do.call(CIMA, c(a, list(gmm_method = "Hansen two-step"))),
+                 "a nearly singular moment covariance \\(scaled condition number 6.6e\\+05, above 1e\\+05\\)")
+  expect_equal(hansen$cautions, hansen$cautions[grepl("Hansen two-step weight", hansen$cautions)])
+  quiet <- expect_silent(do.call(CIMA, c(a, list(gmm_method = "Hansen two-step",
+    control = list(weight_condition_limit = Inf)))))
+  expect_equal(coef(quiet), coef(hansen))
+  expect_length(quiet$cautions, 0)
+  # One-step fits invert no covariance.
+  expect_silent(do.call(CIMA, c(a, list(control = list(weight_condition_limit = 1)))))
+  expect_error(do.call(CIMA, c(a, list(control = list(weight_condition_limit = .5)))), "weight_condition_limit must be")
+})
+
+test_that("weight conditioning ignores exactly redundant directions and ridge weights", {
+  ctl <- list(rank_tol = 1e-9, singularity_method = "none", ridge_strength = 1e-8)
+  # The third report duplicates the first: its null direction gets zero weight.
+  C <- matrix(c(1, 0, 1, 0, 4, 0, 1, 0, 1), 3)
+  w <- optimal_weight(C, cbind(c(1, 0, 1), c(0, 1, 0)), ctl)
+  expect_equal(w$rank, 2)
+  expect_gt(w$condition, 1e12)
+  expect_equal(w$weight_condition, 2)
+  expect_length(weight_caution(w, "Hansen two-step", 1.5), 1)
+  expect_length(weight_caution(w, "Hansen two-step", 2), 0)
+  # A ridge weight is already reported as regularization and is not cautioned again.
+  ctl$singularity_method <- "ridge"
+  ridged <- optimal_weight(diag(c(1, 0)), diag(2), ctl)
+  expect_gt(ridged$weight_condition, 1e7)
+  expect_length(weight_caution(ridged, "Hansen two-step", 1e5), 0)
 })

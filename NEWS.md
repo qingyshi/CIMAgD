@@ -1,3 +1,35 @@
+# CIMAgD 0.1.3
+
+## Binary CATEs outside [-1, 1]
+
+* A fitted linear binary CATE that leaves [-1, 1] at some covariate values no longer stops `CIMA()`. A linear CATE has no global bound, so it can extrapolate beyond [-1, 1], for example at the extremes of a continuous covariate. Such individual values are not risk differences, but averages of the CATE over the target population, such as the ATE and target subgroup effects, can still be valid risk differences. The fit is returned with a caution, issued as a warning, stored in `fit$cautions` and shown by `print()`.
+* `fit$diagnostics$cate_range` gives the range of every fitted CATE (one per trial for MVLP) on Q and on a separate target sample, with the share of points outside [-1, 1].
+* A transported binary effect (pooled or trial-specific) outside [-1, 1] gets a separate caution, because an averaged effect outside [-1, 1] is not a risk difference.
+* `predict()` warns when a predicted binary CATE leaves [-1, 1].
+
+## Working control-risk regression (A.6.3)
+
+* Checked against the paper. The inverse-variance working control fit with its CATE-compatibility bounds, the working joint covariance and the variance anchoring agree with it. Results are unchanged whenever the fitted CATE stays in [-1, 1] on Q, as in the HF example.
+* Where the CATE leaves [-1, 1], no pair of working risks has that difference, so the paper's bounds `max(0, -g) <= gamma0 <= min(1, 1 - g)` are empty. This was the reason for the former stop. The working law now uses the CATE truncated to [-1, 1]. The bounds still apply wherever |g| <= 1. Elsewhere the working risks are the compatible pair closest to the CATE: (0, 1) where g > 1 and (1, 0) where g < -1. All working risks lie in [0, 1], so the Bernoulli variances are valid and the reconstructed covariance is positive semidefinite.
+* If no working mean in the chosen basis satisfies the bounds, the reconstruction no longer stops. The unconstrained inverse-variance fit is projected onto the admissible risks at each point of Q, and the fit is flagged with infeasible risk bounds. Its `infeasibility` element gives the reason.
+* `fit$variance$working_control` has a new column, `cate_truncated`: the share of each trial's tilted law at which the working CATE was truncated. Each trial's `control` element also records `cate_truncation` (shares on Q and under the tilted law, and the CATE range), `projected` and `infeasibility`.
+
+## Automatic working control selection
+
+* The automatic choice between the trial-specific and common working control means is kept. Its issues now include infeasible risk bounds. The order of severity is: estimation failure, unidentified working terms, ill-conditioning, infeasible risk bounds, active risk bounds, and zero residual variance.
+* The common working mean now replaces a flagged trial-specific fit only when it is strictly more stable. A tie keeps the trial-specific mean, which needs no transportability of control risks across trials (A.6.3).
+  * Previously a tie moved the trial to the common mean. This matters when the CATE approaches or leaves [-1, 1], because that constrains the risk bounds of both candidate means alike.
+  * Trials whose common fit resolves their issues are unaffected, for example DAPA-HF and EMPEROR-Reduced in the HF example.
+* CATE truncation is not an issue of either candidate, since both use the same CATE.
+* The reconstruction now stops only when every candidate working fit fails outright.
+
+## GMM weight conditioning
+
+* Reconstruction and Hansen two-step weights now record `weight_condition`: the scaled condition number of every inverted covariance on its range. Exactly redundant directions get zero weight and do not count; the existing `condition` still includes them.
+* When `weight_condition` exceeds the new numerical control `weight_condition_limit` (default 1e5), the fit is returned with a caution, issued as a warning, stored in `fit$cautions` and shown by `print()`. `Inf` disables the caution. Ridge-regularized weights are already reported as regularized and get no second caution.
+* Nearly redundant reports, such as an overall effect with exhaustive subgroup partitions, make the inverted covariance nearly singular. Its inverse then puts extreme weight on the nearly redundant directions. When the linear CATE does not fit all reports, the second-stage estimate can move far from the one-step fit.
+* The default limit comes from 30 simulated data sets with five trials, each reporting an overall effect and three binary partitions, and a misspecified linear CATE. Every second-stage estimate that moved more than three one-step SEs exceeded the limit, and no estimate below it moved more than 2.5 SEs. The HF weights have condition numbers of about 1e3 and get no caution.
+
 # CIMAgD 0.1.2
 
 ## GMM weighting

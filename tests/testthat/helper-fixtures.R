@@ -43,3 +43,12 @@ two_trials <- function(outcome = "binary") {
 small_copula <- function(n = 600L) list(n = n,
   marginals = data.frame(variable = c("x", "z"), distribution = "bernoulli", mean = c(.45, .55)),
   correlation = matrix(c(1, .2, .2, 1), 2))
+
+# One trial with no effect for z <= 0 and a risk difference of .7 for z > 0. The
+# linear CATE in z then leaves [-1, 1] at the upper end of Q (z > 3.7).
+extrapolating_example <- function() list(
+  data_agd = data.frame(trial = "s1", subgroup = c("overall", "z", "z"),
+    stratum = c("TRUE", "z <= 0", "z > 0"), n1 = c(2000, 1000, 1000), n2 = c(2000, 1000, 1000),
+    event1 = c(1100, 200, 900), event2 = c(400, 200, 200)),
+  mu = list(s1 = c(z = 0)), Q = data.frame(z = seq(-4, 4, length.out = 401)),
+  formula_cate = ~ z, formula_tilting = ~ z)

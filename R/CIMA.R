@@ -43,10 +43,15 @@
 #'   list, used only for reconstructed variance (A.6.3). Default is the CATE
 #'   basis. Each trial first fits its own working control mean. A trial whose
 #'   own fit fails or is unstable (unidentified working terms, ill-conditioning,
-#'   active risk bounds, or zero continuous residual variance) automatically
-#'   uses a common working mean fitted to every trial's control-arm reports, if
-#'   that fit is no less stable; other trials keep their own fits. The choice is
-#'   recorded in `variance$working_control`.
+#'   infeasible or active risk bounds, or zero continuous residual variance)
+#'   automatically uses a common working mean fitted to every trial's
+#'   control-arm reports, if that fit is strictly more stable; other trials keep
+#'   their own fits. For binary outcomes the working risks obey the paper's
+#'   CATE-compatibility bounds wherever the fitted CATE lies in \[-1, 1\]; where
+#'   a linear CATE leaves \[-1, 1\], the working law uses the CATE truncated to
+#'   \[-1, 1\]. If no working mean in the basis meets the bounds, its
+#'   unconstrained fit is projected onto them. The choice, the issues found and
+#'   the truncated share are recorded in `variance$working_control`.
 #' @param match_subgroup_proportions Add independent subgroup proportions to
 #'   trial tilting moments. Default FALSE; conflicting counts/mu cause errors.
 #' @param time_indexed Enable Time in the CATE basis; FALSE by default, even if
@@ -81,8 +86,11 @@
 #'   start from the one-step pilot and hold their weight fixed in the final
 #'   variance, and both need the covariance even if variance=FALSE. Redundant
 #'   covariance directions are removed; informative zero-variance directions
-#'   require ridge or a one-step analysis. The value `"two-step"` of earlier
-#'   versions is now `"Hansen two-step"`.
+#'   require ridge or a one-step analysis. Nearly redundant reports, such as an
+#'   overall effect with exhaustive subgroup partitions, make the inverted
+#'   covariance nearly singular and the weight unstable; a caution is issued
+#'   when its scaled condition number exceeds `control$weight_condition_limit`.
+#'   The value `"two-step"` of earlier versions is now `"Hansen two-step"`.
 #' @param method `"common"` (default): one CATE shared by all trials (A1-A6).
 #'   `"MVLP"`: trial-specific CATEs, each identified from its own trial's
 #'   reports, transported to the target and combined by minimum-variance linear
@@ -91,19 +99,22 @@
 #'   Pooling weights need the joint covariance of the trial-specific estimates,
 #'   which is therefore computed even when variance=FALSE.
 #' @param variance Calculate variance (default TRUE). FALSE permits point-only
-#'   one-step common-CATE fits when cross-time covariance or feasible working
-#'   risk models are absent. Reconstruction, Hansen two-step and MVLP fits still
-#'   compute the covariance for their weights but do not report it.
+#'   one-step common-CATE fits, e.g., for repeated horizons without a joint
+#'   Sigma. Reconstruction, Hansen two-step and MVLP fits still compute the
+#'   covariance for their weights but do not report it.
 #' @param bootstrap_reps Number of copula refit replicates, default 200.
 #' @param bootstrap_mc_size Numerical integration size for bootstrap, default
 #'   max(10000, 2*summaryX$n). Common Gaussian draws are reused for integration
 #'   across refits to reduce numerical noise. Only bootstrap uses this setting.
 #' @param seed Optional local RNG seed.
 #' @param control Named numerical controls: rank_tol=1e-9, condition_limit=1e8,
-#'   tilt_tol=1e-10, span_tol=1e-8, max_iter=200, ridge_strength=1e-8. The latter
-#'   is dimensionless; GMM adds it to the column-normalized Gram matrix and H
-#'   adds it to its diagonal-normalized Gram matrix. condition_limit also flags
-#'   ill-conditioned working control regressions.
+#'   tilt_tol=1e-10, span_tol=1e-8, max_iter=200, ridge_strength=1e-8 and
+#'   weight_condition_limit=1e5. ridge_strength is dimensionless; GMM adds it to
+#'   the column-normalized Gram matrix and H adds it to its diagonal-normalized
+#'   Gram matrix. condition_limit also flags ill-conditioned working control
+#'   regressions. weight_condition_limit is the scaled condition number above
+#'   which a reconstruction or Hansen two-step weight gets a caution; Inf
+#'   disables the caution.
 #' @param dataAgD,formulaCATE,formulaTilting Legacy argument aliases.
 #' @param V Retired treatment-effect-only covariance argument. Use joint Sigma.
 #' @return A CIMA object with CATE, ATE, joint target estimates, normalized
@@ -119,7 +130,15 @@
 #'   pooled target effects; `target$trial_estimates` and `target$trial_vcov` the
 #'   trial-specific transported effects with their joint covariance; `pooling`
 #'   the minimum-variance weights for each estimand; and `ATE$by_trial` the
-#'   trial-specific overall effects. Reconstruction is a working approximation
+#'   trial-specific overall effects. `cautions` lists cautions that are also
+#'   issued as warnings: a reconstruction or Hansen two-step weight whose
+#'   inverted covariance is nearly singular (`weight_condition` in
+#'   `gmm$reconstruction` or `gmm$optimal`) and, for binary outcomes, a fitted
+#'   linear CATE that leaves \[-1, 1\] at some covariate values, where it
+#'   extrapolates, and any transported effect outside \[-1, 1\]. The fit is
+#'   still returned; averages of the CATE, such as the ATE, can be valid risk
+#'   differences. `diagnostics$cate_range` gives each fitted CATE's range on Q
+#'   and the target and the share outside \[-1, 1\]. Reconstruction is a working approximation
 #'   under raw complete-outcome randomized-trial influence functions, not exact
 #'   inference for arbitrary adjusted or censored estimates. Continuous
 #'   reconstruction assumes arm-specific constant conditional residual variances.
@@ -182,10 +201,14 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
     if (!is.logical(value) || length(value) != 1L || is.na(value)) stop(nm, " must be TRUE or FALSE.", call. = FALSE)
   }
   if (!is.null(q_target_shared) && (!is.logical(q_target_shared) || length(q_target_shared) != 1L || is.na(q_target_shared))) stop("q_target_shared must be NULL, TRUE or FALSE.", call. = FALSE)
-  defaults <- list(rank_tol = 1e-9, condition_limit = 1e8, tilt_tol = 1e-10, span_tol = 1e-8, max_iter = 200L, ridge_strength = 1e-8)
+  defaults <- list(rank_tol = 1e-9, condition_limit = 1e8, tilt_tol = 1e-10, span_tol = 1e-8, max_iter = 200L,
+                   ridge_strength = 1e-8, weight_condition_limit = 1e5)
   if (length(setdiff(names(control), names(defaults)))) stop("Unknown numerical control.", call. = FALSE)
   ctl <- utils::modifyList(defaults, control)
-  for (nm in setdiff(names(ctl), "max_iter")) check_scalar(ctl[[nm]], nm, .Machine$double.eps)
+  limit <- ctl$weight_condition_limit
+  if (!is.numeric(limit) || length(limit) != 1L || is.na(limit) || limit < 1)
+    stop("weight_condition_limit must be a number >= 1 (Inf disables the caution).", call. = FALSE)
+  for (nm in setdiff(names(ctl), c("max_iter", "weight_condition_limit"))) check_scalar(ctl[[nm]], nm, .Machine$double.eps)
   check_scalar(ctl$max_iter, "max_iter", 1, TRUE)
   if (ctl$rank_tol >= 1) stop("rank_tol must be less than one.", call. = FALSE)
   singularity_method <- singularity_method %||% if (jacobian_diagnostics) "none" else "minimum-norm"
@@ -248,9 +271,11 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
     gmm <- list(method = gmm_method,
                 weighting = if (second_stage) gmm_method else if (is.null(W)) "one-step" else "user-supplied W (one-step)",
                 steps = if (second_stage) 2L else 1L,
-                initial_theta = fit$theta, initial_W = fit$W, reconstruction = NULL, optimal = NULL)
+                initial_theta = fit$theta, initial_W = fit$W, reconstruction = NULL, optimal = NULL,
+                weight_condition_limit = if (second_stage) ctl$weight_condition_limit else NULL)
     bootstrap_q <- !is.null(spec_q) && q_method == "bootstrap"
     prepared_bootstrap <- weight <- NULL
+    cautions <- character()
     if (gmm_method == "reconstruction") {
       weight <- reconstruction_weight(vc_pilot, d, context$moments$J_m_theta, ctl)
       gmm$reconstruction <- weight
@@ -270,10 +295,14 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
       weight_note <- paste("Hansen two-step GMM:", weight$method)
     }
     if (second_stage) {
+      cautions <- c(cautions, weight_caution(weight, gmm_method, ctl$weight_condition_limit))
       fit <- fit_gmm(d, context$moments, context$trial_info, weight$W, ctl, weight_psd = TRUE, blocks = fit$blocks)
       fit$weight_note <- weight_note
     }
     vc <- if (second_stage && keep_covariance) variance_components(context, fit, Sigma, mu_se, formula_control, ctl) else if (keep_covariance) vc_pilot else NULL
+    reconstructed <- vc %||% vc_pilot
+    truncated_trials <- if (is.null(reconstructed)) character() else as.character(names(Filter(
+      function(x) isTRUE(x$control$cate_truncation$share_q > 0), reconstructed$trials)))
     target_fit <- fit_target(target, context$basis, fit, target_times, target_subgroups, vc, shared)
     bootstrap <- NULL
     if (bootstrap_q && keep_covariance) {
@@ -353,7 +382,18 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
         c("trial", "Time", "estimate", "se", "lower", "upper", "weight")]
       rownames(ATE$by_trial) <- NULL
     }
-    result <- list(method = method, CATE = CATE, ATE = ATE,
+    # A linear binary CATE may extrapolate outside [-1, 1] at some covariate
+    # values; the fit is returned with a caution rather than stopped.
+    range_table <- NULL
+    if (outcome == "binary") {
+      range_table <- cate_range(fit, context$basis, target, target_times, shared)
+      effects <- data.frame(trial = if (trial_specific) "pooled" else NA_character_,
+                            target_out$estimates[c("subgroup", "Time", "estimate")])
+      if (trial_specific) effects <- rbind(effects, trial_table[c("trial", "subgroup", "Time", "estimate")])
+      cautions <- c(cautions, binary_cautions(range_table, effects, time_indexed, truncated_trials))
+    }
+    for (msg in cautions) warning(msg, call. = FALSE)
+    result <- list(method = method, outcome = outcome, CATE = CATE, ATE = ATE,
       target = target_out, pooling = if (trial_specific) list(
         method = "Minimum-variance linear pooling of trial-specific transported effects (A.7)",
         weights = pooling$weights, status = pooling$status, map = pooling$map,
@@ -365,12 +405,13 @@ CIMA <- function(data_agd = NULL, mu, Q = NULL, target = NULL,
         foc = fit$foc, objective = fit$objective, alpha = context$moments$alpha,
         c_sj = context$moments$c_sj, W = fit$W, weight_note = fit$weight_note),
       tilting = context$tilting, variance = vc, gmm = gmm, inference_status = inference,
+      cautions = cautions,
       regularization = list(method = singularity_method, used = regularized,
         CATE = fit$regularization, tilting = lapply(context$tilting, `[[`, "regularization"),
         pooling = if (trial_specific) pooling$status else NULL),
       diagnostics = list(J_m_theta = fit$diagnostics, identification = fit$identification,
         H_s = if (jacobian_diagnostics) lapply(context$tilting, `[[`, "diagnostics") else NULL,
-        sufficiency = core$sufficiency),
+        sufficiency = core$sufficiency, cate_range = range_table),
       copula = if (is.null(spec_q)) NULL else list(summaryX = spec_q, method = q_method,
         original_n = spec_q$n, integration_n = nrow(Q), bootstrap = bootstrap),
       basis = context$basis, time_indexed = time_indexed, call = cl)
@@ -425,7 +466,8 @@ fit_cima_core <- function(d, Q, mu, formula_cate, formula_tilting, trial_info,
 #' @param ... Unused.
 #' @return print invisibly returns x; coef returns coefficients (a term-by-trial
 #'   matrix for MVLP); vcov returns a covariance matrix; predict returns fitted
-#'   additive CATE values (one column per trial for MVLP).
+#'   additive CATE values (one column per trial for MVLP), with a warning when a
+#'   binary CATE prediction leaves \[-1, 1\].
 #' @export
 print.CIMA <- function(x, digits = 4, ...) {
   trial_specific <- identical(x$method, "MVLP")
@@ -457,6 +499,7 @@ print.CIMA <- function(x, digits = 4, ...) {
     cat("Common working control mean (A.6.3) used for:", paste(wc$trial[wc$model == "common"], collapse = ", "), "\n")
   cat("GMM weighting:", x$gmm$weighting %||% x$gmm$method, "\n")
   if (x$regularization$used) cat(x$inference_status, "\n")
+  if (length(x$cautions)) cat("\nCaution:", paste("-", x$cautions), sep = "\n")
   invisible(x)
 }
 
@@ -484,8 +527,13 @@ predict.CIMA <- function(object, newdata, time = NULL, ...) {
       stop("Supply one observed time for prediction.", call. = FALSE)
   } else time <- 1
   b <- new_basis(object$basis, as.data.frame(newdata), time)
-  if (!identical(object$method, "MVLP")) return(as.vector(b %*% object$CATE$theta))
-  out <- b %*% object$CATE$coefficients
-  dimnames(out) <- list(NULL, colnames(object$CATE$coefficients))
+  if (identical(object$method, "MVLP")) {
+    out <- b %*% object$CATE$coefficients
+    dimnames(out) <- list(NULL, colnames(object$CATE$coefficients))
+  } else out <- as.vector(b %*% object$CATE$theta)
+  outside <- cate_outside(out)
+  if (identical(object$outcome %||% attr(object$data, "outcome"), "binary") && any(outside))
+    warning("Predicted binary CATE leaves [-1, 1] for ", sum(outside), " of ", length(out),
+            " predictions; the linear CATE extrapolates there, so these values are not risk differences.", call. = FALSE)
   out
 }

@@ -88,7 +88,8 @@ test_that("identification is checked trial by trial", {
 test_that("Hansen two-step MVLP inverts each trial's own moment covariance block", {
   a <- two_trials()
   pilot <- do.call(CIMA, c(a, list(method = "MVLP")))
-  fit <- do.call(CIMA, c(a, list(method = "MVLP", gmm_method = "Hansen two-step")))
+  expect_warning(fit <- do.call(CIMA, c(a, list(method = "MVLP", gmm_method = "Hansen two-step"))),
+                 "nearly singular moment covariances \\(scaled condition number above 1e\\+05: trial s1")
   C <- pilot$variance$moment_covariance
   for (r in list(1:5, 6:10)) {
     expect_equal(unname(fit$moments$W[r, r] %*% C[r, r]), diag(5), tolerance = 1e-6)

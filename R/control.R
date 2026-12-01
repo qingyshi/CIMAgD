@@ -1,8 +1,20 @@
+# A linear binary CATE may leave [-1, 1] at some covariate values. Such values
+# are extrapolations, not risk differences; averages of the CATE can still be valid.
+cate_outside <- function(g, tol = 1e-8) abs(g) > 1 + tol
+
 # A.6.3 working nuisance regressions only; this is not the A.8 arm-mean estimator.
 # Rows of A are tilted subgroup means of the working basis. By default they are the
 # receiving trial's own reports. A pooled (common) fit uses every trial's reported
 # control means, each aggregated under its own tilted law, but keeps the receiving
 # trial's basis, CATE-compatibility bounds and residual-variance reports.
+#
+# Binary working risks must lie in [0, 1], so the working CATE is the fitted CATE
+# truncated to [-1, 1]. Where |g| <= 1 the fit obeys the paper's bounds
+# max(0, -g) <= b'beta <= min(1, 1 - g); where a linear CATE leaves [-1, 1] no
+# risks have difference g, and the working risks are the compatible pair closest
+# to it, (0, 1) or (1, 0). If |g| <= 1 on all of Q this is the paper's constrained
+# fit. If no working mean in the basis meets the bounds, the unconstrained fit is
+# projected onto them pointwise and the fit is flagged as infeasible.
 fit_working_control <- function(b, alpha, w, g, reports, outcome, control, pooled = NULL) {
   A_own <- crossprod(alpha, b) / nrow(b)
   if (is.null(pooled)) {
@@ -37,31 +49,46 @@ fit_working_control <- function(b, alpha, w, g, reports, outcome, control, poole
   u <- z$u[, keep, drop = FALSE]
   unconstrained <- as.vector(crossprod(u, y))
   b_reduced <- b %*% transform
-  constrained <- FALSE
+  coefficient <- unconstrained
+  constrained <- projected <- FALSE
+  infeasibility <- truncation <- NULL
   if (outcome == "binary") {
-    if (any(abs(g) > 1 + 1e-8)) stop(binary_cate_message(), call. = FALSE)
-    lower <- pmax(0, -g); upper <- pmin(1, 1 - g)
-    predicted <- as.vector(b_reduced %*% unconstrained)
-    if (any(predicted < lower - 1e-10 | predicted > upper + 1e-10)) {
+    outside <- cate_outside(g)
+    g_work <- pmin(1, pmax(-1, g))
+    lower <- pmax(0, -g_work); upper <- pmin(1, 1 - g_work)
+    inside <- which(!outside)
+    excess <- function(coefficient) {
+      if (!length(inside)) return(0)
+      p <- as.vector(b_reduced[inside, , drop = FALSE] %*% coefficient)
+      max(0, lower[inside] - p, p - upper[inside])
+    }
+    if (excess(unconstrained) > 1e-10) {
       constrained <- TRUE
-      fit <- tryCatch(quadprog::solve.QP(Dmat = diag(2, sum(keep)),
-        dvec = 2 * unconstrained, Amat = t(rbind(b_reduced, -b_reduced)),
-        bvec = c(lower, -upper)), error = function(e) e)
-      if (inherits(fit, "error")) stop("No feasible working control-risk regression in the chosen basis: ",
-        conditionMessage(fit), ". Change formula_control or provide Sigma.", call. = FALSE)
-      coefficient <- fit$solution
-    } else coefficient <- unconstrained
-  } else coefficient <- unconstrained
+      bi <- b_reduced[inside, , drop = FALSE]
+      qp <- tryCatch(quadprog::solve.QP(Dmat = diag(2, sum(keep)), dvec = 2 * unconstrained,
+        Amat = t(rbind(bi, -bi)), bvec = c(lower[inside], -upper[inside])), error = function(e) e)
+      if (!inherits(qp, "error") && excess(qp$solution) <= 1e-7) coefficient <- qp$solution else {
+        projected <- TRUE
+        infeasibility <- paste("No working control mean in the chosen basis satisfies the risk bounds",
+          if (inherits(qp, "error")) paste0("(", conditionMessage(qp), ")") else "(numerical verification failed)")
+      }
+    }
+    truncation <- list(share_q = mean(outside), share_tilted = sum(w * outside) / sum(w),
+                       range = range(g))
+  }
   beta <- as.vector(transform %*% coefficient); names(beta) <- colnames(b)
-  gamma0 <- as.vector(b %*% beta); gamma1 <- gamma0 + g
+  linear <- as.vector(b %*% beta)
   if (outcome == "binary") {
-    if (min(c(gamma0, gamma1)) < -1e-7 || max(c(gamma0, gamma1)) > 1 + 1e-7)
-      stop("Working risk constraints failed numerical verification.", call. = FALSE)
-    gamma0 <- pmin(1, pmax(0, gamma0)); gamma1 <- pmin(1, pmax(0, gamma1))
+    # Pointwise projection onto the admissible risks: no change where the bounds
+    # hold, the compatible pair closest to g where the CATE is truncated, and
+    # the nearest admissible risks after an infeasible constrained fit.
+    gamma0 <- pmin(upper, pmax(lower, linear))
+    gamma1 <- pmin(1, pmax(0, gamma0 + g_work))
     v0 <- gamma0 * (1 - gamma0); v1 <- gamma1 * (1 - gamma1)
     residual_model <- "Bernoulli conditional variance"
     residual_diagnostics <- NULL
   } else {
+    gamma0 <- linear; gamma1 <- gamma0 + g
     estimate_residual <- function(gamma, se_arm, n_arm) {
       means <- as.vector(crossprod(alpha, gamma) / nrow(alpha))
       centered <- sweep(matrix(gamma, nrow(alpha), ncol(alpha)), 2, means, "-")
@@ -86,40 +113,43 @@ fit_working_control <- function(b, alpha, w, g, reports, outcome, control, poole
        rank = sum(keep), basis_dimension = ncol(b), condition = condition,
        retained_columns = colnames(b)[selected], dropped_columns = colnames(b)[-selected],
        identification = "Independent columns in formula order (intercept retained)",
-       constrained = constrained, zero_se_weight_fallback = any(se == 0),
+       constrained = constrained, projected = projected, infeasibility = infeasibility,
+       cate_truncation = truncation, zero_se_weight_fallback = any(se == 0),
        residual_model = residual_model, residual_diagnostics = residual_diagnostics)
 }
 
-binary_cate_message <- function() paste("Fitted binary CATE leaves [-1, 1] on Q; no compatible working arm risks.",
-  "Simplify the CATE, supply Sigma, or use variance=FALSE.")
-
 # Stability flags of a working control fit, ordered by severity for comparison.
+# CATE truncation is not a flag: it depends on the CATE, which every candidate
+# working mean for a trial shares.
 working_control_issues <- function(x, outcome, control) {
   if (inherits(x, "error"))
-    return(list(flags = "estimation failure", severity = c(1, 0, 0, 0, 0), message = conditionMessage(x)))
+    return(list(flags = "estimation failure", severity = c(1, 0, 0, 0, 0, 0), message = conditionMessage(x)))
   dropped <- length(x$dropped_columns)
   ill <- !is.finite(x$condition) || x$condition > (control$condition_limit %||% 1e8)
-  boundary <- isTRUE(x$constrained)
+  projected <- isTRUE(x$projected)
+  boundary <- isTRUE(x$constrained) && !projected
   zero_variance <- outcome == "continuous" && isTRUE(x$residual_diagnostics$control$at_boundary ||
                                                      x$residual_diagnostics$treatment$at_boundary)
   flags <- c(if (dropped) "unidentified working terms", if (ill) "ill-conditioned",
-             if (boundary) "active risk bounds", if (zero_variance) "zero residual variance")
-  list(flags = flags, severity = c(0, dropped, ill, boundary, zero_variance), message = NULL)
+             if (projected) "infeasible risk bounds", if (boundary) "active risk bounds",
+             if (zero_variance) "zero residual variance")
+  list(flags = flags, severity = c(0, dropped, ill, projected, boundary, zero_variance), message = NULL)
 }
 
-lexicographic_le <- function(a, b) {
+lexicographic_lt <- function(a, b) {
   differ <- which(a != b)
-  !length(differ) || a[differ[1L]] < b[differ[1L]]
+  length(differ) > 0L && a[differ[1L]] < b[differ[1L]]
 }
 
 # Automatic A.6.3 working control model. The trial-specific fit is kept whenever
 # it is stable. A trial whose own fit fails, drops unidentified terms, is
-# ill-conditioned, needs active risk bounds, or (continuous) has zero residual
-# variance receives the common working mean instead, provided that fit is no less
-# stable. Other trials are unaffected. The working mean only approximates missing
-# covariances; it does not enter the CATE estimator.
+# ill-conditioned, has infeasible or active risk bounds, or (continuous) has zero
+# residual variance receives the common working mean instead, provided that fit
+# is strictly more stable. Ties keep the trial-specific mean, which needs no
+# transportability of control risks across trials. Other trials are unaffected.
+# The working mean only approximates missing covariances; it does not enter the
+# CATE estimator.
 select_working_control <- function(s, b, alpha, w, g, reports, outcome, control, pooled_rows) {
-  if (outcome == "binary" && any(abs(g) > 1 + 1e-8)) stop(binary_cate_message(), call. = FALSE)
   specific <- tryCatch(fit_working_control(b, alpha, w, g, reports, outcome, control), error = identity)
   specific_issues <- working_control_issues(specific, outcome, control)
   chosen <- specific; common_issues <- NULL
@@ -133,9 +163,9 @@ select_working_control <- function(s, b, alpha, w, g, reports, outcome, control,
     common <- tryCatch(fit_working_control(b, alpha, w, g, reports, outcome, control, pooled = rows),
                        error = identity)
     common_issues <- working_control_issues(common, outcome, control)
-    if (!inherits(common, "error") && lexicographic_le(common_issues$severity, specific_issues$severity)) {
+    if (!inherits(common, "error") && lexicographic_lt(common_issues$severity, specific_issues$severity)) {
       chosen <- common
-      reason <- if (length(common_issues$flags)) "common fit is no less stable than the trial-specific fit" else
+      reason <- if (length(common_issues$flags)) "common fit is more stable than the trial-specific fit" else
         "common fit resolves the trial-specific issues"
     } else reason <- "common fit is not more stable; trial-specific fit retained"
   }
@@ -148,7 +178,8 @@ select_working_control <- function(s, b, alpha, w, g, reports, outcome, control,
     trial_specific_issues = specific_issues$flags, trial_specific_error = specific_issues$message,
     common_issues = common_issues$flags, common_error = common_issues$message,
     summary = data.frame(trial = s, model = chosen$model, trial_specific_issues = describe(specific_issues),
-                         common_issues = describe(common_issues), reason = reason))
+                         common_issues = describe(common_issues), reason = reason,
+                         cate_truncated = chosen$cate_truncation$share_tilted %||% NA_real_))
   chosen
 }
 

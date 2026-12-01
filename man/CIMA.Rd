@@ -85,10 +85,15 @@ pilot fit. MVLP uses only its trial-diagonal blocks.}
 list, used only for reconstructed variance (A.6.3). Default is the CATE
 basis. Each trial first fits its own working control mean. A trial whose
 own fit fails or is unstable (unidentified working terms, ill-conditioning,
-active risk bounds, or zero continuous residual variance) automatically
-uses a common working mean fitted to every trial's control-arm reports, if
-that fit is no less stable; other trials keep their own fits. The choice is
-recorded in \code{variance$working_control}.}
+infeasible or active risk bounds, or zero continuous residual variance)
+automatically uses a common working mean fitted to every trial's
+control-arm reports, if that fit is strictly more stable; other trials keep
+their own fits. For binary outcomes the working risks obey the paper's
+CATE-compatibility bounds wherever the fitted CATE lies in [-1, 1]; where
+a linear CATE leaves [-1, 1], the working law uses the CATE truncated to
+[-1, 1]. If no working mean in the basis meets the bounds, its
+unconstrained fit is projected onto them. The choice, the issues found and
+the truncated share are recorded in \code{variance$working_control}.}
 
 \item{match_subgroup_proportions}{Add independent subgroup proportions to
 trial tilting moments. Default FALSE; conflicting counts/mu cause errors.}
@@ -132,8 +137,11 @@ contributions; with MVLP, each trial inverts its own block. Both refits
 start from the one-step pilot and hold their weight fixed in the final
 variance, and both need the covariance even if variance=FALSE. Redundant
 covariance directions are removed; informative zero-variance directions
-require ridge or a one-step analysis. The value \code{"two-step"} of earlier
-versions is now \code{"Hansen two-step"}.}
+require ridge or a one-step analysis. Nearly redundant reports, such as an
+overall effect with exhaustive subgroup partitions, make the inverted
+covariance nearly singular and the weight unstable; a caution is issued
+when its scaled condition number exceeds \code{control$weight_condition_limit}.
+The value \code{"two-step"} of earlier versions is now \code{"Hansen two-step"}.}
 
 \item{method}{\code{"common"} (default): one CATE shared by all trials (A1-A6).
 \code{"MVLP"}: trial-specific CATEs, each identified from its own trial's
@@ -144,9 +152,9 @@ Pooling weights need the joint covariance of the trial-specific estimates,
 which is therefore computed even when variance=FALSE.}
 
 \item{variance}{Calculate variance (default TRUE). FALSE permits point-only
-one-step common-CATE fits when cross-time covariance or feasible working
-risk models are absent. Reconstruction, Hansen two-step and MVLP fits still
-compute the covariance for their weights but do not report it.}
+one-step common-CATE fits, e.g., for repeated horizons without a joint
+Sigma. Reconstruction, Hansen two-step and MVLP fits still compute the
+covariance for their weights but do not report it.}
 
 \item{bootstrap_reps}{Number of copula refit replicates, default 200.}
 
@@ -157,10 +165,13 @@ across refits to reduce numerical noise. Only bootstrap uses this setting.}
 \item{seed}{Optional local RNG seed.}
 
 \item{control}{Named numerical controls: rank_tol=1e-9, condition_limit=1e8,
-tilt_tol=1e-10, span_tol=1e-8, max_iter=200, ridge_strength=1e-8. The latter
-is dimensionless; GMM adds it to the column-normalized Gram matrix and H
-adds it to its diagonal-normalized Gram matrix. condition_limit also flags
-ill-conditioned working control regressions.}
+tilt_tol=1e-10, span_tol=1e-8, max_iter=200, ridge_strength=1e-8 and
+weight_condition_limit=1e5. ridge_strength is dimensionless; GMM adds it to
+the column-normalized Gram matrix and H adds it to its diagonal-normalized
+Gram matrix. condition_limit also flags ill-conditioned working control
+regressions. weight_condition_limit is the scaled condition number above
+which a reconstruction or Hansen two-step weight gets a caution; Inf
+disables the caution.}
 
 \item{dataAgD, formulaCATE, formulaTilting}{Legacy argument aliases.}
 
@@ -180,7 +191,15 @@ as a term-by-trial matrix; \code{target$estimates} and \code{target$vcov} hold t
 pooled target effects; \code{target$trial_estimates} and \code{target$trial_vcov} the
 trial-specific transported effects with their joint covariance; \code{pooling}
 the minimum-variance weights for each estimand; and \code{ATE$by_trial} the
-trial-specific overall effects. Reconstruction is a working approximation
+trial-specific overall effects. \code{cautions} lists cautions that are also
+issued as warnings: a reconstruction or Hansen two-step weight whose
+inverted covariance is nearly singular (\code{weight_condition} in
+\code{gmm$reconstruction} or \code{gmm$optimal}) and, for binary outcomes, a fitted
+linear CATE that leaves [-1, 1] at some covariate values, where it
+extrapolates, and any transported effect outside [-1, 1]. The fit is
+still returned; averages of the CATE, such as the ATE, can be valid risk
+differences. \code{diagnostics$cate_range} gives each fitted CATE's range on Q
+and the target and the share outside [-1, 1]. Reconstruction is a working approximation
 under raw complete-outcome randomized-trial influence functions, not exact
 inference for arbitrary adjusted or censored estimates. Continuous
 reconstruction assumes arm-specific constant conditional residual variances.

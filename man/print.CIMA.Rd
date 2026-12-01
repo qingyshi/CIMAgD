@@ -32,7 +32,8 @@ MVLP, of the trial-specific transported estimates (\code{"trial"}).}
 \value{
 print invisibly returns x; coef returns coefficients (a term-by-trial
 matrix for MVLP); vcov returns a covariance matrix; predict returns fitted
-additive CATE values (one column per trial for MVLP).
+additive CATE values (one column per trial for MVLP), with a warning when a
+binary CATE prediction leaves [-1, 1].
 }
 \description{
 Methods for a CIMA fit

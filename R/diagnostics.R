@@ -77,3 +77,48 @@ diagnose_tilting <- function(h_plus, basis, indicators, tol = 1e-8) {
        sufficient = all(columns$in_span), unresolved = columns$term[!columns$in_span],
        interpretation = "Empirical sufficient span check under Q, not a test of A6.")
 }
+
+# Range of every fitted CATE (one per trial for MVLP) at every horizon on Q and,
+# when it differs, on the target sample. For binary outcomes, `outside` is the
+# share of points where the linear CATE leaves [-1, 1].
+cate_range <- function(fit, spec, target, target_times, shared) {
+  rows <- list()
+  for (blk in fit$blocks) for (tt in names(spec$basis_q)) {
+    theta <- fit$theta[blk$columns]; time <- as.numeric(tt)
+    values <- stats::setNames(list(as.vector(spec$basis_q[[tt]] %*% theta)), if (shared) "Q = target" else "Q")
+    if (!shared && time %in% target_times)
+      values$target <- as.vector(new_basis(spec, target, time) %*% theta)
+    for (nm in names(values)) rows[[length(rows) + 1L]] <- data.frame(cate = blk$name, Time = time,
+      sample = nm, min = min(values[[nm]]), max = max(values[[nm]]), outside = mean(cate_outside(values[[nm]])))
+  }
+  out <- do.call(rbind, rows); rownames(out) <- NULL
+  out
+}
+
+# Binary-outcome cautions, returned with the fit and issued as warnings. A linear
+# CATE outside [-1, 1] at some covariate values extrapolates there, but its
+# averages over the target can still be valid risk differences. An averaged
+# effect outside [-1, 1] is not a risk difference.
+binary_cautions <- function(range_table, effects, time_indexed, truncated_trials = character()) {
+  out <- character()
+  ext <- range_table[range_table$outside > 0, , drop = FALSE]
+  bad <- effects[cate_outside(effects$estimate), , drop = FALSE]
+  if (nrow(ext)) {
+    where <- paste0(ifelse(ext$cate == "common", "", paste0("trial ", ext$cate, ", ")),
+      if (time_indexed) paste0("Time ", ext$Time, ", ") else "",
+      ext$sample, ": ", signif(100 * ext$outside, 3), "% of points, range ",
+      signif(ext$min, 3), " to ", signif(ext$max, 3))
+    out <- c(out, paste0("The fitted binary CATE leaves [-1, 1] (", paste(where, collapse = "; "),
+      "). The linear CATE extrapolates at these covariate values, so individual CATE values there are not risk differences",
+      if (nrow(bad)) "." else "; the target averages, such as the ATE, stay within [-1, 1] and remain valid.",
+      if (length(truncated_trials)) paste0(" Covariance reconstruction truncated the working CATE to [-1, 1] ",
+        "at these points (", paste(truncated_trials, collapse = ", "), ").")))
+  }
+  if (nrow(bad)) {
+    label <- paste0(ifelse(is.na(bad$trial), "", paste0(bad$trial, " ")), bad$subgroup,
+      if (time_indexed) paste0(" at Time ", bad$Time) else "", " = ", signif(bad$estimate, 3))
+    out <- c(out, paste0("Transported binary effect outside [-1, 1]: ", paste(label, collapse = "; "),
+      ". The CATE extrapolates beyond valid risk differences even on average; revise the CATE basis or check the target."))
+  }
+  out
+}

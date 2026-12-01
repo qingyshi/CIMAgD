@@ -53,7 +53,8 @@ variance_components <- function(context, fit, Sigma, mu_se, formula_control, con
         stop("Sigma fixed normalization coordinate must have zero variance/covariance.", call. = FALSE)
       method <- "Supplied complete joint influence covariance"
       selection[[s]] <- data.frame(trial = s, model = "supplied Sigma", trial_specific_issues = NA_character_,
-                                   common_issues = NA_character_, reason = "complete joint Sigma supplied")
+                                   common_issues = NA_character_, reason = "complete joint Sigma supplied",
+                                   cate_truncated = NA_real_)
     } else {
       if (length(unique(ds$Time)) > 1L) stop("Repeated horizons within trial ", s,
         " require a joint Sigma with cross-time covariance (variance=FALSE permits a one-step common-CATE point fit).", call. = FALSE)
